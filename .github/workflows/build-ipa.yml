@@ -1,0 +1,85 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ipa_url:
+        description: "URL to a decrypted Reddit IPA (leave blank to use the BASE_IPA_URL secret)"
+        required: false
+        type: string
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve base IPA
+        env:
+          INPUT_URL: ${{ inputs.base_ipa_url }}
+          SECRET_URL: ${{ secrets.BASE_IPA_URL }}
+        run: |
+          set -euo pipefail
+          URL="${INPUT_URL:-${SECRET_URL:-}}"
+          if [ -z "$URL" ]; then
+            echo "::error::No base IPA. Set the BASE_IPA_URL secret (a clean decrypted Reddit IPA) or pass base_ipa_url."
+            exit 1
+          fi
+          curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/base.ipa" "$URL"
+          ls -lh "$RUNNER_TEMP/base.ipa"
+
+      - name: Verify the base IPA is decrypted
+        run: |
+          set -euo pipefail
+          SCRIPT="$(mktemp -d)"
+          unzip -Z1 "$RUNNER_TEMP/base.ipa" > "$SCRIPT/files"
+          APP_DIR=$(grep -oE '^Payload/[^/]+\.app/' "$SCRIPT/files" | sort -u | head -1)
+          unzip -p "$RUNNER_TEMP/base.ipa" "${APP_DIR}Info.plist" > "$SCRIPT/Info.plist"
+          EXEC=$(plutil -extract CFBundleExecutable raw -o - "$SCRIPT/Info.plist")
+          unzip -p "$RUNNER_TEMP/base.ipa" "$APP_DIR$EXEC" > "$SCRIPT/binary"
+          if otool -l "$SCRIPT/binary" | grep -q 'cryptid 1'; then
+            echo "::error::The base IPA is encrypted. Supply a decrypted IPA."
+            exit 1
+          fi
+          echo "base Reddit version: $(plutil -extract CFBundleShortVersionString raw -o - "$SCRIPT/Info.plist")"
+
+      - name: Build and inject
+        run: |
+          chmod +x build-ipa.sh
+          ./build-ipa.sh "$RUNNER_TEMP/base.ipa"
+
+      - name: Collect output
+        id: collect
+        run: |
+          set -euo pipefail
+          IPA=$(ls -t packages/RedditFilter_*.ipa | head -1)
+          echo "ipa=$IPA"     >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$IPA")" >> "$GITHUB_OUTPUT"
+          echo "size=$(stat -f%z "$IPA")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipa
+          path: ${{ steps.collect.outputs.ipa }}
+          retention-days: 90
+
+      - name: Publish as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="unsigned-build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" "${{ steps.collect.outputs.ipa }}" \
+            --title "Unsigned build ${GITHUB_RUN_NUMBER}" \
+            --notes "Unsigned IPA built from ${GITHUB_SHA} by Actions. Sign locally before installing." \
+            --latest
